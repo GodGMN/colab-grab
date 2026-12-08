@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Retry `colab new` until one of the requested GPUs is free.
+# Retries only on 502/503/504 (no capacity). A 400 (no quota for that GPU) drops it from the list.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: colab-grab -s NAME --gpu L4[,G4,...] [--every SECS] [--max-wait DURATION] [--high-mem]
+
+  -s, --session   session name (required)
+  --gpu           GPUs in order of preference, comma separated (required)
+  --every         base seconds between rounds, plus up to 50% jitter (default 90, minimum 60)
+  --max-wait      give up after this long: 30m, 2h, 5400s (default 3h)
+  --high-mem      passed through to colab new
+
+Prints "GRABBED <GPU>" and exits 0 on success. Exit 2: every GPU got 400 (no quota).
+Exit 3: timed out. Exit 1: any other error.
+EOF
+}
+
+name="" gpus="" every=90 max_wait="3h" high_mem=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|--session) name="$2"; shift 2 ;;
+    --gpu) gpus="$2"; shift 2 ;;
+    --every) every="$2"; shift 2 ;;
+    --max-wait) max_wait="$2"; shift 2 ;;
+    --high-mem) high_mem=(--high-mem); shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "colab-grab: unknown argument $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+[ -n "$name" ] && [ -n "$gpus" ] || { usage >&2; exit 1; }
+[[ "$every" =~ ^[0-9]+$ ]] || { echo "colab-grab: --every must be seconds" >&2; exit 1; }
+[ "$every" -ge 60 ] || every=60
+
+case "$max_wait" in
+  *h) limit=$(( ${max_wait%h} * 3600 )) ;;
+  *m) limit=$(( ${max_wait%m} * 60 )) ;;
+  *s) limit=${max_wait%s} ;;
+  *)  limit=$max_wait ;;
+esac
+
+IFS=',' read -r -a candidates <<< "${gpus^^}"
+for g in "${candidates[@]}"; do
+  case "$g" in T4|L4|G4|H100|A100) ;; *) echo "colab-grab: unknown GPU $g (T4, L4, G4, H100, A100)" >&2; exit 1 ;; esac
+done
+
+if colab sessions 2>/dev/null | grep -qw -- "$name"; then
+  echo "colab-grab: session '$name' already exists" >&2
+  exit 1
+fi
+
+start=$(date +%s) round=0
+while :; do
+  round=$((round + 1))
+  remaining=()
+  for g in "${candidates[@]}"; do
+    out=$(colab new -s "$name" --gpu "$g" "${high_mem[@]}" 2>&1)
+    rc=$?
+    if [ $rc -eq 0 ]; then
+      echo "$(date +%T) round $round: GRABBED $g ($name)"
+      echo "GRABBED $g"
+      exit 0
+    fi
+    if grep -q "HTTP 50[234]" <<< "$out"; then
+      echo "$(date +%T) round $round: $g no capacity"
+      remaining+=("$g")
+    elif grep -q "Backend rejected accelerator" <<< "$out"; then
+      echo "$(date +%T) round $round: $g rejected (400, no quota): dropped"
+    else
+      echo "$(date +%T) round $round: $g unexpected error, stopping:" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+  done
+  candidates=("${remaining[@]}")
+  if [ ${#candidates[@]} -eq 0 ]; then
+    echo "colab-grab: no GPU left with quota" >&2
+    exit 2
+  fi
+  elapsed=$(( $(date +%s) - start ))
+  if [ "$elapsed" -ge "$limit" ]; then
+    echo "colab-grab: no capacity after ${elapsed}s" >&2
+    exit 3
+  fi
+  sleep $(( every + RANDOM % (every / 2 + 1) ))
+done
